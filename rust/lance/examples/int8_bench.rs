@@ -3,6 +3,8 @@ use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Int8Array, RecordBatch, RecordBatchIterator, UInt32Array,
     cast::AsArray, types::UInt32Type,
 };
+use arrow_select::concat::concat_batches;
+use datafusion::physical_plan::display::DisplayableExecutionPlan;
 use futures::{StreamExt, TryStreamExt, stream};
 use lance::{
     Dataset, Result,
@@ -14,6 +16,7 @@ use lance::{
     index::{DatasetIndexExt, vector::VectorIndexParams},
 };
 use lance_arrow::FixedSizeListArrayExt;
+use lance_datafusion::exec::{ExecutionSummaryCounts, collect_execution_metrics, execute_plan};
 use lance_index::{
     IndexType,
     optimize::OptimizeOptions,
@@ -103,13 +106,7 @@ async fn build(uri: &str, n: usize, parts: usize) -> Result<()> {
     timing("build", start)
 }
 
-async fn search(
-    ds: &Dataset,
-    q: &Int8Array,
-    parts: usize,
-    ef: usize,
-    check: bool,
-) -> Result<Vec<u32>> {
+async fn search(ds: &Dataset, q: &Int8Array, parts: usize, ef: usize) -> Result<Vec<u32>> {
     let mut scan = ds.scan();
     scan.project(&["id"])?
         .nearest("vector", q, K)?
@@ -118,17 +115,25 @@ async fn search(
         scan.use_index(false);
     } else {
         scan.fast_search().nprobes(parts).ef(ef);
-        if check {
-            let plan = scan.explain_plan(false).await?;
-            assert!(
-                plan.contains("ANN")
-                    && !plan.contains("KNNVectorDistance")
-                    && !plan.contains("UnionExec"),
-                "{plan}"
-            );
-        }
     }
-    let hits = scan.try_into_batch().await?;
+    let plan = scan.create_plan().await?;
+    let description = DisplayableExecutionPlan::new(plan.as_ref())
+        .indent(false)
+        .to_string();
+    assert_eq!(description.contains("ANN"), ef != 0, "{description}");
+    assert_eq!(
+        description.contains("KNNVectorDistance"),
+        ef == 0,
+        "{description}"
+    );
+    assert!(!description.contains("UnionExec"), "{description}");
+    let stream = execute_plan(plan.clone(), Default::default())?;
+    let schema = stream.schema();
+    let batches = stream.try_collect::<Vec<_>>().await?;
+    let hits = concat_batches(&schema, &batches)?;
+    let mut stats = ExecutionSummaryCounts::default();
+    collect_execution_metrics(plan.as_ref(), &mut stats);
+    assert_eq!(stats.index_comparisons > 0, ef != 0, "{stats:?}");
     let ids = hits["id"].as_primitive::<UInt32Type>().values().to_vec();
     assert_eq!(ids.len(), K);
     assert_eq!(ids.iter().collect::<HashSet<_>>().len(), K);
@@ -148,7 +153,7 @@ async fn one(uri: &str, q: &Int8Array, parts: usize, ef: usize) -> Result<(Vec<u
         })
         .load()
         .await?;
-    let hits = search(&ds, q, parts, ef, false).await?;
+    let hits = search(&ds, q, parts, ef).await?;
     let ms = start.elapsed().as_secs_f64() * 1000.;
     let stats = tracker.stats();
     assert!(
@@ -204,23 +209,58 @@ async fn verify_storage(ds: &Dataset, parts: usize, rows: usize, after_delete: b
     }))
 }
 
+// Check the first exact result with a separate signed integer implementation.
+// The query norm is constant, so it cancels when ranking by cosine.
+fn reference_ids(rows: usize, query: &Int8Array) -> Vec<u32> {
+    let mut scores = Vec::with_capacity(rows);
+    for start in (0..rows).step_by(16384) {
+        let batch = bytes(start as u64 + 1, (rows - start).min(16384));
+        for (offset, row) in batch.values().as_chunks::<DIM>().0.iter().enumerate() {
+            let mut dot = 0_i32;
+            let mut squared = 0_i32;
+            for (&x, &y) in row.iter().zip(query.values()) {
+                dot += i32::from(x) * i32::from(y);
+                squared += i32::from(x).pow(2);
+            }
+            scores.push((
+                f64::from(dot) / f64::from(squared).sqrt(),
+                (start + offset) as u32,
+            ));
+        }
+    }
+    scores.select_nth_unstable_by(K - 1, |a, b| b.0.total_cmp(&a.0));
+    scores[..K].iter().map(|s| s.1).collect()
+}
+
 async fn measure(uri: &str, cache: &str, parts: usize, ef: usize, count: usize) -> Result<()> {
     let ds = Dataset::open(cache).await?;
-    verify_storage(&ds, parts, ds.count_rows(None).await?, false).await?;
+    let rows = ds.count_rows(None).await?;
+    verify_storage(&ds, parts, rows, false).await?;
     let mut truth = Vec::with_capacity(count);
     for i in 0..count {
         let q = bytes(0x200000000 + i as u64, 1);
-        truth.push((q.clone(), search(&ds, &q, parts, 0, false).await?));
+        let ids = search(&ds, &q, parts, 0).await?;
+        if i == 0 {
+            assert!(reference_ids(rows, &q).iter().all(|id| ids.contains(id)));
+            record(json!({"stage":"independent_exact","matches":K}))?;
+        }
+        truth.push((q, ids));
     }
-    search(&ds, &truth[0].0, parts, ef, true).await?;
+    search(&ds, &truth[0].0, parts, ef).await?;
     let mut passed = true;
     for (mode, path) in [("cold", uri), ("warm", cache)] {
         for concurrency in [1, 8, 32] {
             let start = Instant::now();
-            let results: Vec<_> = stream::iter(truth.iter())
-                .map(|(q, expected)| async move {
-                    let (ids, ms, gets) = one(path, q, parts, ef).await?;
+            let results: Vec<_> = stream::iter(truth.iter().enumerate())
+                .map(|(query_id, (q, expected))| async move {
+                    let result = one(path, q, parts, ef).await;
+                    if result.is_err() {
+                        record(json!({"stage":"failed_query","mode":mode,"concurrency":concurrency,"query":query_id}))?;
+                    }
+                    let (ids, ms, gets) = result?;
                     let matches = ids.iter().filter(|x| expected.contains(x)).count();
+                    record(json!({"stage":"query","mode":mode,"concurrency":concurrency,
+                        "query":query_id,"ms":ms,"hits":matches,"reads":gets}))?;
                     Ok::<_, lance::Error>((ms, matches, gets))
                 })
                 .buffer_unordered(concurrency)
@@ -254,6 +294,54 @@ async fn measure(uri: &str, cache: &str, parts: usize, ef: usize, count: usize) 
     record(json!({"stage": "recall_check", "passed": passed}))
 }
 
+async fn check_change(
+    ds: &Dataset,
+    expected: RecordBatch,
+    parts: usize,
+    ef: usize,
+    stage: &str,
+) -> Result<()> {
+    let start = expected["id"].as_primitive::<UInt32Type>().value(0);
+    let end = start as usize + expected.num_rows();
+    let mut scan = ds.scan();
+    scan.filter(&format!("id >= {start} AND id < {end}"))?;
+    let actual = scan.try_into_batch().await?;
+    assert_eq!(actual.num_rows(), expected.num_rows());
+    let vectors = expected["vector"].as_fixed_size_list();
+    let mut seen = HashSet::new();
+    for (i, &id) in actual["id"]
+        .as_primitive::<UInt32Type>()
+        .values()
+        .iter()
+        .enumerate()
+    {
+        assert!(seen.insert(id));
+        let vector = actual["vector"].as_fixed_size_list().value(i);
+        assert_eq!(&vector, &vectors.value((id - start) as usize));
+    }
+    let key = vectors.value(0);
+    let q = key.as_primitive::<arrow_array::types::Int8Type>();
+    let ids = search(ds, q, parts, ef).await?;
+    assert_eq!(ids[0], start);
+    let exact = search(ds, q, parts, 0).await?;
+    let matches = ids.iter().filter(|v| exact.contains(v)).count();
+    // The self-query checks visibility. Score recall separately on held-out queries.
+    let mut hits = 0;
+    for i in 0..3 {
+        let q = bytes(0x200000000 + i, 1);
+        let truth = search(ds, &q, parts, 0).await?;
+        let found = search(ds, &q, parts, ef).await?;
+        hits += found.iter().filter(|id| truth.contains(id)).count();
+    }
+    let recall = hits as f64 / (3 * K) as f64;
+    record(
+        json!({"stage":stage,"checked_rows":actual.num_rows(),"self_query_hits":matches,
+        "queries":3,"recall":recall}),
+    )?;
+    assert!(recall >= 0.995);
+    Ok(())
+}
+
 async fn mutate(uri: &str, n: usize, parts: usize, ef: usize) -> Result<()> {
     let mut ds = Dataset::open(uri).await?;
     let append = batch(n, 128, 0x300000000)?;
@@ -266,7 +354,8 @@ async fn mutate(uri: &str, n: usize, parts: usize, ef: usize) -> Result<()> {
     ds.optimize_indices(&OptimizeOptions::append()).await?;
     timing("append_index_128", start)?;
     let appended = bytes(0x300000000, 1);
-    assert_eq!(search(&ds, &appended, parts, ef, true).await?[0], n as u32);
+    assert_eq!(ds.count_rows(None).await?, n + 128);
+    check_change(&ds, append, parts, ef, "after_append").await?;
     let start = Instant::now();
     let (updated, _) = MergeInsertBuilder::try_new(Arc::new(ds), vec!["id".into()])?
         .when_matched(WhenMatched::UpdateAll)
@@ -276,8 +365,9 @@ async fn mutate(uri: &str, n: usize, parts: usize, ef: usize) -> Result<()> {
     ds = (*updated).clone();
     ds.optimize_indices(&OptimizeOptions::append()).await?;
     timing("update_index_1", start)?;
-    let replacement = bytes(0x400000000, 1);
-    assert_eq!(search(&ds, &replacement, parts, ef, true).await?[0], 0);
+    assert_eq!(ds.count_rows(None).await?, n + 128);
+    let replacement = batch(0, 1, 0x400000000)?;
+    check_change(&ds, replacement.clone(), parts, ef, "after_update").await?;
     let start = Instant::now();
     ds.delete(&format!("id >= {n}")).await?;
     timing("delete_128", start)?;
@@ -308,9 +398,21 @@ async fn mutate(uri: &str, n: usize, parts: usize, ef: usize) -> Result<()> {
             .sum::<usize>(),
         n
     );
-    assert_eq!(search(&ds, &replacement, parts, ef, true).await?[0], 0);
+    check_change(&ds, replacement, parts, ef, "after_compact").await?;
+    let mut live = Vec::new();
+    for fragment in ds.get_fragments() {
+        for file in &fragment.metadata().files {
+            live.push(format!("data/{}", file.path));
+        }
+    }
+    for index in ds.load_indices().await?.iter() {
+        for name in ["index.idx", "auxiliary.idx"] {
+            live.push(format!("_indices/{}/{name}", index.uuid));
+        }
+    }
+    record(json!({"stage": "live_objects", "keys":live}))?;
     assert!(
-        search(&ds, &appended, parts, ef, true)
+        search(&ds, &appended, parts, ef)
             .await?
             .iter()
             .all(|&id| id < n as u32)
