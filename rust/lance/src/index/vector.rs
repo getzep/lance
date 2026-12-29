@@ -3196,23 +3196,22 @@ mod tests {
                 let rows =
                     batch[lance_index::vector::flat::storage::FLAT_COLUMN].as_fixed_size_list();
                 assert_eq!(rows.value_type(), DataType::Int8);
-                stored.extend(
+                stored.extend_from_slice(
                     rows.values()
                         .as_primitive::<Int8Type>()
                         .values()
-                        .chunks_exact(DIM)
-                        .map(<[i8]>::to_vec),
+                        .as_chunks::<DIM>()
+                        .0,
                 );
             }
         }
-        let mut original: Vec<_> = vectors
+        let mut original = vectors
             .values()
             .as_primitive::<Int8Type>()
             .values()
-            .chunks_exact(DIM)
-            .take(383)
-            .map(<[i8]>::to_vec)
-            .collect();
+            .as_chunks::<DIM>()
+            .0[..383]
+            .to_vec();
         original.sort_unstable();
         stored.sort_unstable();
         assert_eq!(stored, original);
@@ -3259,6 +3258,12 @@ mod tests {
         partial
             .nearest("vector", &query, 1)?
             .distance_metric(DistanceType::Cosine);
+        let error = partial.explain_plan(false).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("up-to-date index coverage"));
+        // Restricting the query to just the new fragment would otherwise
+        // bypass the mixed ANN/flat plan and trigger a full vector scan.
+        partial.with_fragments(vec![dataset.fragments().last().unwrap().clone()]);
         let error = partial.explain_plan(false).await.unwrap_err();
         assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
         assert!(error.to_string().contains("up-to-date index coverage"));

@@ -415,6 +415,24 @@ impl Scanner {
             }
         }
 
+        // A native Int8 HNSW query must never silently scan uncovered rows,
+        // even when the fragment scope excludes every indexed fragment.
+        let check_coverage = async |metric: MetricType, segments: &[IndexMetadata]| {
+            if element_type == DataType::Int8
+                && metric == MetricType::Cosine
+                && !segments.is_empty()
+                && self
+                    .dataset
+                    .vector_index_types_for_segments(&q.column, segments)
+                    .await?
+                    .contains(&IndexType::IvfHnswFlat)
+            {
+                return Err(Error::invalid_input(
+                    "Int8 cosine HNSW requires up-to-date index coverage. Index new or updated rows before searching.",
+                ));
+            }
+            Ok(())
+        };
         if let Some((index_name, index_segments, index_metric)) = index_and_segments {
             if let Some(factor) = self.quantized_refine_factor {
                 Self::validate_quantized_refine(&q, &vector_type, &index_segments, factor)?;
@@ -450,19 +468,8 @@ impl Scanner {
             // on the targeted flat path below — only the specific stale rows, not the whole
             // fragment, so sparse overlays incur near-zero overhead.
             let stale_rows = self.overlay_stale_vector_rows(&index_segments)?;
-            // Native Int8 HNSW queries must never silently scan uncovered rows.
-            if (!fallback_fragments.is_empty() || !stale_rows.is_empty())
-                && element_type == DataType::Int8
-                && index_metric == MetricType::Cosine
-                && self
-                    .dataset
-                    .vector_index_types_for_segments(&q.column, &index_segments)
-                    .await?
-                    .contains(&IndexType::IvfHnswFlat)
-            {
-                return Err(Error::invalid_input(
-                    "Int8 cosine HNSW requires up-to-date index coverage. Index new or updated rows before searching.",
-                ));
+            if !fallback_fragments.is_empty() || !stale_rows.is_empty() {
+                check_coverage(index_metric, &index_segments).await?;
             }
             if self.is_batch_nearest {
                 let mixed = !fallback_fragments.is_empty();
@@ -628,6 +635,7 @@ impl Scanner {
                 .unwrap_or_else(|| default_distance_type_for(&element_type));
             q.metric_type = Some(metric);
             validate_distance_type_for(metric, &element_type)?;
+            check_coverage(metric, &chosen_index_segments).await?;
             // No index found. use flat search.
             let mut columns = vec![q.column.clone()];
             if let Some(refine_expr) = filter_plan.refine_expr.as_ref() {
