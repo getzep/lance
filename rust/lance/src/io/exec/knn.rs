@@ -232,6 +232,27 @@ pub fn check_segment_contract(
     }
 }
 
+fn validate_int8_cosine_query(key: &dyn Array, dim: usize) -> DataFusionResult<()> {
+    if key.null_count() > 0 || key.is_empty() || dim == 0 || !key.len().is_multiple_of(dim) {
+        return Err(DataFusionError::Execution(format!(
+            "Expected complete, non-null Int8 query vectors of dimension {dim}, got {} values with {} nulls",
+            key.len(),
+            key.null_count()
+        )));
+    }
+    if key
+        .as_primitive::<arrow_array::types::Int8Type>()
+        .values()
+        .chunks(dim)
+        .any(|row| row.iter().all(|&v| v == 0))
+    {
+        return Err(DataFusionError::Execution(
+            "Cosine requires a nonzero Int8 query".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 /// Normalize a single query vector for a cosine index, returning `query` unchanged
 /// for other metrics.
 pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataFusionResult<Query> {
@@ -239,6 +260,10 @@ pub fn normalize_query_for_index(index: &dyn VectorIndex, query: Query) -> DataF
         return Ok(query);
     }
 
+    if query.key.data_type() == &DataType::Int8 {
+        validate_int8_cosine_query(&query.key, query.key.len())?;
+        return Ok(query);
+    }
     let mut query = query;
     let key = normalize_arrow(&query.key)
         .map_err(|e| DataFusionError::Execution(format!("Failed to normalize query: {e}")))?
@@ -291,6 +316,10 @@ pub fn normalize_batch_query_for_index(
         return Ok(query);
     }
 
+    if query.key.data_type() == &DataType::Int8 {
+        validate_int8_cosine_query(&query.key, dim)?;
+        return Ok(query);
+    }
     let normalized: Vec<ArrayRef> = (0..query_count)
         .map(|i| {
             normalize_arrow(&query.key.slice(i * dim, dim))

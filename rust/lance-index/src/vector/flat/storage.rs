@@ -11,7 +11,7 @@ use crate::vector::storage::{DistCalculator, VectorStore, visit_selected_vectors
 use crate::vector::utils::do_prefetch;
 use arrow::array::AsArray;
 use arrow::compute::concat_batches;
-use arrow::datatypes::{Float16Type, Float64Type, UInt8Type};
+use arrow::datatypes::{Float16Type, Float64Type, Int8Type, UInt8Type};
 use arrow_array::ArrowPrimitiveType;
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, RecordBatch, UInt64Array,
@@ -35,6 +35,14 @@ fn cosine_norms_cache(
 ) -> Option<Arc<Float32Array>> {
     if distance_type != DistanceType::Cosine {
         return None;
+    }
+    if vectors.value_type() == DataType::Int8 {
+        let values = vectors.values().as_primitive::<Int8Type>().values();
+        return Some(Arc::new(Float32Array::from_iter_values(
+            values
+                .chunks_exact(vectors.value_length() as usize)
+                .map(i8::norm_l2),
+        )));
     }
     norm_l2_fsl(vectors).ok().map(Arc::new)
 }
@@ -634,6 +642,7 @@ where
 }
 
 pub enum FlatFloatDistanceCalc<'a> {
+    Int8(FlatDistanceCal<'a, Int8Type>),
     Float16(FlatDistanceCal<'a, Float16Type>),
     Float32(FlatDistanceCal<'a, Float32Type>),
     Float64(FlatDistanceCal<'a, Float64Type>),
@@ -647,6 +656,12 @@ impl<'a> FlatFloatDistanceCalc<'a> {
         vector_norms: Option<&'a [f32]>,
     ) -> Self {
         match vectors.value_type() {
+            DataType::Int8 => Self::Int8(FlatDistanceCal::<Int8Type>::new(
+                vectors,
+                query,
+                distance_type,
+                vector_norms,
+            )),
             DataType::Float16 => Self::Float16(FlatDistanceCal::<Float16Type>::new(
                 vectors,
                 query,
@@ -676,6 +691,12 @@ impl<'a> FlatFloatDistanceCalc<'a> {
         vector_norms: Option<&'a [f32]>,
     ) -> Self {
         match vectors.value_type() {
+            DataType::Int8 => Self::Int8(FlatDistanceCal::<Int8Type>::new_from_id(
+                vectors,
+                id,
+                distance_type,
+                vector_norms,
+            )),
             DataType::Float16 => Self::Float16(FlatDistanceCal::<Float16Type>::new_from_id(
                 vectors,
                 id,
@@ -702,6 +723,7 @@ impl<'a> FlatFloatDistanceCalc<'a> {
 impl DistCalculator for FlatFloatDistanceCalc<'_> {
     fn distance(&self, id: u32) -> f32 {
         match self {
+            Self::Int8(calc) => calc.distance(id),
             Self::Float16(calc) => calc.distance(id),
             Self::Float32(calc) => calc.distance(id),
             Self::Float64(calc) => calc.distance(id),
@@ -710,6 +732,7 @@ impl DistCalculator for FlatFloatDistanceCalc<'_> {
 
     fn distance_all(&self, k_hint: usize) -> Vec<f32> {
         match self {
+            Self::Int8(calc) => calc.distance_all(k_hint),
             Self::Float16(calc) => calc.distance_all(k_hint),
             Self::Float32(calc) => calc.distance_all(k_hint),
             Self::Float64(calc) => calc.distance_all(k_hint),
@@ -723,6 +746,7 @@ impl DistCalculator for FlatFloatDistanceCalc<'_> {
         visit: impl FnMut(u32, f32),
     ) -> bool {
         match self {
+            Self::Int8(calc) => calc.try_visit_selected_distances(offsets, scratch, visit),
             Self::Float16(calc) => calc.try_visit_selected_distances(offsets, scratch, visit),
             Self::Float32(calc) => calc.try_visit_selected_distances(offsets, scratch, visit),
             Self::Float64(calc) => calc.try_visit_selected_distances(offsets, scratch, visit),
@@ -731,6 +755,7 @@ impl DistCalculator for FlatFloatDistanceCalc<'_> {
 
     fn prefetch(&self, id: u32) {
         match self {
+            Self::Int8(calc) => calc.prefetch(id),
             Self::Float16(calc) => calc.prefetch(id),
             Self::Float32(calc) => calc.prefetch(id),
             Self::Float64(calc) => calc.prefetch(id),

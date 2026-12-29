@@ -2284,6 +2284,15 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
                 ))
             })?,
         )?;
+        if self.distance_type == DistanceType::Cosine && query.key.data_type() == &DataType::Int8 {
+            let (_, distances) = lance_index::vector::kmeans::kmeans_find_partitions_arrow_array(
+                &centroid,
+                query.key.as_ref(),
+                1,
+                self.distance_type,
+            )?;
+            return Ok(distances.value(0));
+        }
         let distance_type = if self.distance_type == DistanceType::Cosine {
             DistanceType::L2
         } else {
@@ -3810,7 +3819,9 @@ impl<S: IvfSubIndex + 'static, Q: Quantization + 'static> VectorIndex for IVFInd
     }
 
     fn find_partitions(&self, query: &Query) -> Result<(UInt32Array, Float32Array)> {
-        let dt = if self.distance_type == DistanceType::Cosine {
+        let dt = if self.distance_type == DistanceType::Cosine
+            && query.key.data_type() != &DataType::Int8
+        {
             DistanceType::L2
         } else {
             self.distance_type

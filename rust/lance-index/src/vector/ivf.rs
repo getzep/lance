@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use arrow_array::{Array, FixedSizeListArray, Float32Array, RecordBatch, UInt32Array};
 
+use arrow_schema::DataType;
 pub use builder::IvfBuildParams;
 use lance_core::{Error, Result};
 use lance_linalg::distance::{DistanceType, MetricType};
@@ -185,7 +186,9 @@ impl IvfTransformer {
         let mut transforms: Vec<Arc<dyn Transformer>> =
             vec![Arc::new(super::transform::Flatten::new(vector_column))];
 
-        let dt = if distance_type == DistanceType::Cosine {
+        let signed_cosine =
+            distance_type == DistanceType::Cosine && centroids.value_type() == DataType::UInt8;
+        let dt = if distance_type == DistanceType::Cosine && !signed_cosine {
             transforms.push(Arc::new(super::transform::NormalizeTransformer::new(
                 vector_column,
             )));
@@ -193,7 +196,9 @@ impl IvfTransformer {
         } else {
             distance_type
         };
-        transforms.push(Arc::new(KeepFiniteVectors::new(vector_column)));
+        transforms.push(Arc::new(
+            KeepFiniteVectors::new(vector_column).with_nonzero_int8(signed_cosine),
+        ));
 
         let ivf_transform = Arc::new(PartitionTransformer::new(
             centroids.clone(),

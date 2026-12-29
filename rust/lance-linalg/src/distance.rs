@@ -189,6 +189,7 @@ impl DistanceType {
     /// Compute distances from `query` to each row of `vectors`, propagating row nulls.
     ///
     /// L2, cosine and dot accept Float16/Float32/Float64 queries and Int8 queries.
+    /// Cosine on two Int8 arrays uses integer dot products and scalar norms.
     /// An Int8 query also accepts Float32, Int16, or Int32 stored vectors; both
     /// sides are widened to Float32, preserving the legacy mixed-type behavior.
     /// Other query and stored element types must match. Hamming accepts UInt8.
@@ -466,11 +467,21 @@ mod tests {
         );
     }
 
-    /// The `_arrow_batch` entry points that accept `Int8` widen the query element
-    /// by element.
-    /// A null there used to reach an `unwrap`, so a query column with a null in
-    /// its values panicked instead of returning an error, on the metrics that
-    /// accept `Int8`.
+    #[test]
+    fn test_int8_cosine_signed_extremes() {
+        let query = Int8Array::from(vec![-128, 0]);
+        let rows = FixedSizeListArray::try_new_from_values(
+            Int8Array::from(vec![-128, 0, 127, 0, 0, -128, -3, 4]),
+            2,
+        )
+        .unwrap();
+        let distances = DistanceType::Cosine.batch(&query, &rows).unwrap();
+        for (&distance, expected) in distances.values().iter().zip([0., 2., 1., 0.4]) {
+            approx::assert_abs_diff_eq!(distance, expected, epsilon = 1e-6);
+        }
+    }
+
+    /// A null query element must return an error before kernel dispatch.
     #[test]
     fn test_arrow_batch_rejects_null_int8_query() {
         let targets =

@@ -86,13 +86,21 @@ impl Transformer for NormalizeTransformer {
 #[derive(Debug)]
 pub(crate) struct KeepFiniteVectors {
     column: String,
+    nonzero_int8: bool,
 }
 
 impl KeepFiniteVectors {
     pub fn new(column: impl AsRef<str>) -> Self {
         Self {
             column: column.as_ref().to_owned(),
+            nonzero_int8: false,
         }
+    }
+
+    // Float cosine drops zero rows after normalization. Signed bytes skip normalization.
+    pub fn with_nonzero_int8(mut self, enabled: bool) -> Self {
+        self.nonzero_int8 = enabled;
+        self
     }
 }
 
@@ -142,6 +150,15 @@ impl Transformer for KeepFiniteVectors {
                 DataType::Float16 => is_all_finite::<Float16Type>(data.values()),
                 DataType::Float32 => is_all_finite::<Float32Type>(data.values()),
                 DataType::Float64 => is_all_finite::<Float64Type>(data.values()),
+                DataType::Int8 if self.nonzero_int8 => {
+                    data.values().null_count() == 0
+                        && data
+                            .values()
+                            .as_primitive::<arrow_array::types::Int8Type>()
+                            .values()
+                            .chunks_exact(data.value_length() as usize)
+                            .all(|row| row.iter().any(|&x| x != 0))
+                }
                 DataType::UInt8 | DataType::Int8 => data.values().null_count() == 0,
                 _ => false,
             };
@@ -160,7 +177,15 @@ impl Transformer for KeepFiniteVectors {
                     // f32 vectors are computed in f32 space, so they have the same limit as f64.
                     DataType::Float64 => is_all_finite::<Float64Type>(&data),
                     DataType::UInt8 => data.null_count() == 0,
-                    DataType::Int8 => data.null_count() == 0,
+                    DataType::Int8 => {
+                        data.null_count() == 0
+                            && (!self.nonzero_int8
+                                || data
+                                    .as_primitive::<arrow_array::types::Int8Type>()
+                                    .values()
+                                    .iter()
+                                    .any(|&x| x != 0))
+                    }
                     _ => false,
                 };
                 if is_valid {

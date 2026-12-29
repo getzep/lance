@@ -363,10 +363,12 @@ impl HNSW {
                 // reaches the passing rows. Keep its sparse-mask scan safeguard
                 // even when the dispersed-mask estimate favors traversal.
                 let sparse_basic_mask = !params.use_acorn && remained < storage.len() / 10;
-                if remained <= graph_work
-                    || scan_cheaper_than_filling_beam
-                    || sparse_basic_mask
-                    || self.len() < storage.len()
+                // Native Int8 queries must stay on the graph even for sparse filters.
+                if query.data_type() != &DataType::Int8
+                    && (remained <= graph_work
+                        || scan_cheaper_than_filling_beam
+                        || sparse_basic_mask
+                        || self.len() < storage.len())
                 {
                     // Only a storage scan can see matching rows beyond the graph.
                     self.flat_search(storage, query, k, prefilter_bitset, &params)

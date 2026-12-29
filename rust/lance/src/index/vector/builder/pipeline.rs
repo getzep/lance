@@ -739,6 +739,68 @@ pub(super) async fn train_ivf<S: IvfSubIndex + 'static, Q: Quantization + 'stati
         .as_ref()
         .ok_or(Error::invalid_input("IVF build params not set"))?;
 
+    if S::name() == HNSW::name()
+        && Q::quantization_type() == QuantizationType::Flat
+        && options.distance_type == DistanceType::Cosine
+        && get_vector_type(dataset.schema(), &options.column)?.1 == DataType::Int8
+    {
+        // Use sampled directions as fixed pivots. A spherical k-means step
+        // would require normalized floating-point copies of the input rows.
+        let count = ivf_params
+            .num_partitions
+            .ok_or_else(|| Error::invalid_input("missing IVF partition count"))?;
+        let sample = match &ivf_params.centroids {
+            Some(centroids) => centroids.as_ref().clone(),
+            None => {
+                utils::maybe_sample_ivf_training_data(
+                    dataset,
+                    &options.column,
+                    count.saturating_mul(8),
+                    options.fragment_filter.as_deref(),
+                )
+                .await?
+            }
+        };
+        if sample.value_type() != DataType::Int8
+            || dim == 0
+            || sample.value_length() as usize != dim
+            || (ivf_params.centroids.is_some() && sample.len() != count)
+        {
+            return Err(Error::invalid_input(format!(
+                "expected {count} Int8 pivots of dimension {dim}, got {} rows of {}",
+                sample.len(),
+                sample.data_type()
+            )));
+        }
+        let values = sample.values().as_primitive::<datatypes::Int8Type>();
+        let valid: Vec<_> = values
+            .values()
+            .chunks_exact(dim)
+            .enumerate()
+            .filter(|(i, row)| {
+                sample.is_valid(*i)
+                    && (values.null_count() == 0 || values.slice(i * dim, dim).null_count() == 0)
+                    && row.iter().any(|&x| x != 0)
+            })
+            .map(|(_, row)| row)
+            .collect();
+        if valid.len() < count {
+            return Err(Error::invalid_input(format!(
+                "need {count} nonzero Int8 pivots, got {}",
+                valid.len()
+            )));
+        }
+        // The IVF Tensor byte type is unsigned. Preserve each signed byte
+        // verbatim. The cosine routing kernels interpret it as signed.
+        let bytes = arrow_array::UInt8Array::from_iter_values(
+            (0..count).flat_map(|i| valid[i * valid.len() / count].iter().map(|&x| x as u8)),
+        );
+        return Ok(IvfModel::new(
+            FixedSizeListArray::try_new_from_values(bytes, dim as i32)?,
+            None,
+        ));
+    }
+
     // For fresh V3 CPU IVF_PQ builds (where merge writes full shuffle loss),
     // automatically engage streaming IVF training when the nominal training
     // sample would exceed the process memory budget.
@@ -1035,6 +1097,16 @@ pub(super) async fn train_quantizer<S: IvfSubIndex + 'static, Q: Quantization + 
         start.elapsed().as_secs_f32()
     );
 
+    if Q::quantization_type() == QuantizationType::Flat
+        && training_data.value_type() == DataType::Int8
+        && options.distance_type == DistanceType::Cosine
+    {
+        let params = options
+            .quantizer_params
+            .as_ref()
+            .ok_or_else(|| Error::invalid_input("missing flat build parameters"))?;
+        return Q::build(&training_data, options.distance_type, params);
+    }
     let training_data =
         utils::prepare_quantizer_training_data(training_data, options.distance_type)?;
 

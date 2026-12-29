@@ -2066,7 +2066,13 @@ async fn merge_partitions(
                 DataType::FixedSizeList(
                     Arc::new(arrow_schema::Field::new(
                         "item",
-                        centroids.value_type(),
+                        if distance_type == DistanceType::Cosine
+                            && centroids.value_type() == DataType::UInt8
+                        {
+                            DataType::Int8
+                        } else {
+                            centroids.value_type()
+                        },
                         true,
                     )),
                     centroids.value_length(),

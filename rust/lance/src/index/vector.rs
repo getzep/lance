@@ -470,6 +470,18 @@ impl VectorIndexParams {
         }
     }
 
+    /// Build HNSW graphs over the original vectors in each IVF partition.
+    /// For cosine on fixed-size Int8 lists, sampled rows serve as fixed routing
+    /// pivots. Use Int8 queries, and optimize appended rows before fast search.
+    ///
+    /// ```
+    /// use lance::index::vector::VectorIndexParams;
+    /// use lance_index::vector::{ivf::IvfBuildParams, hnsw::builder::HnswBuildParams};
+    /// use lance_linalg::distance::DistanceType;
+    /// let params = VectorIndexParams::ivf_hnsw(
+    ///     DistanceType::Cosine, IvfBuildParams::new(4), HnswBuildParams::default(),
+    /// );
+    /// ```
     pub fn ivf_hnsw(
         distance_type: DistanceType,
         ivf: IvfBuildParams,
@@ -3138,10 +3150,137 @@ mod tests {
     use lance_datagen::{BatchCount, RowCount, array};
     use lance_file::writer::FileWriterOptions;
     use lance_index::metrics::NoOpMetricsCollector;
+    use lance_index::optimize::OptimizeOptions;
     use lance_index::vector::ivf::builder::IvfBuildParams;
     use lance_index::vector::kmeans::KMeansAlgorithm;
     use lance_linalg::distance::MetricType;
     use roaring::RoaringTreemap;
+
+    #[tokio::test]
+    async fn int8_hnsw_cosine() -> Result<()> {
+        const DIM: usize = 256;
+        let mut state = 17u32;
+        let values = arrow_array::Int8Array::from_iter_values((0..384 * DIM).map(|_| {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            (state >> 24) as i8
+        }));
+        let vectors = FixedSizeListArray::try_new_from_values(values, DIM as i32)?;
+        let query = vectors.value(383);
+        let batch = RecordBatch::try_from_iter([(
+            "vector",
+            Arc::new(vectors.slice(0, 383)) as arrow_array::ArrayRef,
+        )])?;
+        let mut dataset = Dataset::write(
+            RecordBatchIterator::new([Ok(batch.clone())], batch.schema()),
+            "memory://",
+            Some(WriteParams {
+                max_rows_per_file: 128,
+                ..Default::default()
+            }),
+        )
+        .await?;
+        let params = VectorIndexParams::ivf_hnsw(
+            DistanceType::Cosine,
+            IvfBuildParams::new(2),
+            HnswBuildParams::default().num_edges(12).ef_construction(48),
+        );
+        let metadata = dataset
+            .create_index(&["vector"], IndexType::Vector, None, &params, true)
+            .await?;
+        let index = dataset
+            .open_vector_index("vector", &metadata.uuid, &NoOpMetricsCollector)
+            .await?;
+        let mut stored = Vec::new();
+        for partition in 0..2 {
+            for batch in index.partition_storage_batches(partition).await? {
+                let rows =
+                    batch[lance_index::vector::flat::storage::FLAT_COLUMN].as_fixed_size_list();
+                assert_eq!(rows.value_type(), DataType::Int8);
+                stored.extend(
+                    rows.values()
+                        .as_primitive::<Int8Type>()
+                        .values()
+                        .chunks_exact(DIM)
+                        .map(<[i8]>::to_vec),
+                );
+            }
+        }
+        let mut original: Vec<_> = vectors
+            .values()
+            .as_primitive::<Int8Type>()
+            .values()
+            .chunks_exact(DIM)
+            .take(383)
+            .map(<[i8]>::to_vec)
+            .collect();
+        original.sort_unstable();
+        stored.sort_unstable();
+        assert_eq!(stored, original);
+        let mut scan = dataset.scan();
+        scan.nearest("vector", &query, 128)?
+            .distance_metric(DistanceType::Cosine)
+            .nprobes(2)
+            .ef(256)
+            .fast_search()
+            .with_row_id();
+        let plan = scan.explain_plan(false).await?;
+        assert!(
+            plan.contains("ANN") && !plan.contains("KNNVectorDistance"),
+            "{plan}"
+        );
+        let hits = scan.try_into_batch().await?;
+        let mut exact = dataset.scan();
+        exact
+            .nearest("vector", &query, 128)?
+            .distance_metric(DistanceType::Cosine)
+            .use_index(false)
+            .with_row_id();
+        let truth = exact.try_into_batch().await?;
+        let expected = truth["_rowid"]
+            .as_primitive::<arrow_array::types::UInt64Type>()
+            .values();
+        let actual = hits["_rowid"]
+            .as_primitive::<arrow_array::types::UInt64Type>()
+            .values();
+        let recall = actual.iter().filter(|id| expected.contains(id)).count() as f32 / 128.0;
+        assert!(recall >= 0.995, "recall={recall}");
+        assert_eq!(&hits["_distance"], &truth["_distance"]);
+        let extra = RecordBatch::try_from_iter([(
+            "vector",
+            Arc::new(vectors.slice(383, 1)) as arrow_array::ArrayRef,
+        )])?;
+        dataset
+            .append(
+                RecordBatchIterator::new([Ok(extra.clone())], extra.schema()),
+                None,
+            )
+            .await?;
+        let mut partial = dataset.scan();
+        partial
+            .nearest("vector", &query, 1)?
+            .distance_metric(DistanceType::Cosine);
+        let error = partial.explain_plan(false).await.unwrap_err();
+        assert!(matches!(error, Error::InvalidInput { .. }), "{error}");
+        assert!(error.to_string().contains("up-to-date index coverage"));
+        dataset.optimize_indices(&OptimizeOptions::append()).await?;
+        let mut full = dataset.scan();
+        full.nearest("vector", &query, 1)?
+            .distance_metric(DistanceType::Cosine)
+            .nprobes(2);
+        let plan = full.explain_plan(false).await?;
+        assert!(
+            plan.contains("ANN")
+                && !plan.contains("UnionExec")
+                && !plan.contains("KNNVectorDistance"),
+            "{plan}"
+        );
+        let top = full.try_into_batch().await?;
+        assert_eq!(
+            top["vector"].as_fixed_size_list().value(0).as_ref(),
+            query.as_ref()
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn test_nullable_vector_count_stops_at_threshold() {
@@ -4848,7 +4987,6 @@ mod tests {
 
         // Run optimize_indices to index the newly added data and merge indices
         // We set num_indices_to_merge to a high value to force merging all indices into one
-        use lance_index::optimize::OptimizeOptions;
         target_dataset
             .optimize_indices(&OptimizeOptions::merge(10))
             .await

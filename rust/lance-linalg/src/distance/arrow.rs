@@ -230,6 +230,18 @@ fn numeric_int8_query(
 ) -> Result<Vec<f32>> {
     let query = query.ok_or_else(|| operation.error("Int8 values require a query"))?;
     let query = query.as_primitive::<Int8Type>();
+    if matches!(operation, Operation::Batch(DistanceType::Cosine))
+        && vectors.value_type() == DataType::Int8
+    {
+        let mut distances = vec![0.0; vectors.len()];
+        i8::cosine_batch_into(
+            query.values(),
+            vectors.values().as_primitive::<Int8Type>().values(),
+            dim,
+            &mut distances,
+        );
+        return Ok(distances);
+    }
     let query = Float32Array::from(query.values().iter().map(|&v| v as f32).collect::<Vec<_>>());
     let vectors = vectors.convert_to_floating_point()?;
     numeric::<Float32Type>(operation, Some(&query), &vectors, dim)

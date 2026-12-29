@@ -182,6 +182,20 @@ fn l2_scalar_mixed<
     s + sums.iter().copied().sum()
 }
 
+impl L2 for i8 {
+    #[inline]
+    fn l2(x: &[Self], y: &[Self]) -> f32 {
+        assert_equal_lengths(x.len(), y.len());
+        x.iter()
+            .zip(y)
+            .map(|(&x, &y)| {
+                let delta = i32::from(x) - i32::from(y);
+                i64::from(delta * delta)
+            })
+            .sum::<i64>() as f32
+    }
+}
+
 impl L2 for u8 {
     #[inline]
     fn l2(x: &[Self], y: &[Self]) -> f32 {

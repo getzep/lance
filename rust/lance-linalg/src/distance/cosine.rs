@@ -65,6 +65,8 @@ pub trait Cosine: Dot + Normalize {
     }
 }
 
+impl Cosine for i8 {}
+
 impl Cosine for u8 {
     #[inline]
     fn cosine(x: &[Self], other: &[Self]) -> f32 {

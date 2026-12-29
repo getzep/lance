@@ -1290,6 +1290,26 @@ mod x86 {
     }
 }
 
+impl Dot for i8 {
+    #[inline]
+    fn dot(x: &[Self], y: &[Self]) -> f32 {
+        assert_equal_lengths(x.len(), y.len());
+        // Keep the inner reduction in i32 for SIMD. Even -128 * -128
+        // cannot overflow a partial sum of 65,536 products.
+        x.chunks(65536)
+            .zip(y.chunks(65536))
+            .map(|(a, b)| {
+                i64::from(
+                    a.iter()
+                        .zip(b)
+                        .map(|(&x, &y)| i32::from(x) * i32::from(y))
+                        .sum::<i32>(),
+                )
+            })
+            .sum::<i64>() as f32
+    }
+}
+
 impl Dot for u8 {
     #[inline]
     fn dot(x: &[Self], y: &[Self]) -> f32 {

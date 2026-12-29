@@ -985,6 +985,26 @@ pub(crate) async fn optimize_vector_indices_v2(
 
     let format_version = dataset_format_version(dataset);
 
+    // Int8 cosine routes by fixed sample pivots. Keep them across delta builds
+    // and merges so all segments agree on partition ids.
+    let fixed;
+    let options = if distance_type == DistanceType::Cosine
+        && ivf_model
+            .centroids_array()
+            .is_some_and(|c| c.value_type() == DataType::UInt8)
+    {
+        if options.enable_partition_rebalancing {
+            return Err(Error::not_supported(
+                "Int8 cosine HNSW uses fixed partitions",
+            ));
+        }
+        fixed = options
+            .clone()
+            .num_indices_to_merge(Some(options.num_indices_to_merge.unwrap_or(0)));
+        &fixed
+    } else {
+        options
+    };
     let shuffler = if super::builder::pipeline::uses_fixed_partitions(options) {
         Some(create_owned_ivf_shuffler(
             num_partitions,

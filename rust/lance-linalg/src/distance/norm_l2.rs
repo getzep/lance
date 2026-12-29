@@ -15,6 +15,13 @@ pub trait Normalize: Num {
     fn norm_l2(vector: &[Self]) -> f32;
 }
 
+impl Normalize for i8 {
+    #[inline]
+    fn norm_l2(vector: &[Self]) -> f32 {
+        <Self as super::Dot>::dot(vector, vector).sqrt()
+    }
+}
+
 impl Normalize for u8 {
     #[inline]
     fn norm_l2(vector: &[Self]) -> f32 {

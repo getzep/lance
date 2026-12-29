@@ -21,7 +21,7 @@ use std::{collections::HashMap, ops::MulAssign};
 use arrow_array::{
     Array, ArrayRef, FixedSizeListArray, Float32Array, PrimitiveArray, UInt32Array,
     cast::AsArray,
-    types::{ArrowPrimitiveType, Float16Type, Float32Type, Float64Type, UInt8Type},
+    types::{ArrowPrimitiveType, Float16Type, Float32Type, Float64Type, Int8Type, UInt8Type},
 };
 use arrow_array::{ArrowNumericType, UInt8Array};
 use arrow_ord::sort::sort_to_indices;
@@ -34,7 +34,7 @@ use lance_linalg::distance::dot_f16::{
     PackedCentroidsF16, amx_fp16_available, amx_fp16_supported, dot_f16_batch_16,
 };
 use lance_linalg::distance::hamming::{hamming, hamming_distance_batch_into};
-use lance_linalg::distance::{DistanceType, Normalize, dot_distance_batch_into};
+use lance_linalg::distance::{Cosine, DistanceType, Normalize, dot_distance_batch_into};
 use lance_linalg::kernels::{
     Normalizable, argmin_value_float, argmin_value_float_with_bias, normalize,
 };
@@ -2265,6 +2265,14 @@ pub fn kmeans_find_partitions_arrow_array(
     }
 
     match (centroids.value_type(), query.data_type()) {
+        (DataType::UInt8, DataType::Int8) if distance_type == DistanceType::Cosine => {
+            let pivots = signed_pivots(centroids);
+            let query = query.as_primitive::<Int8Type>().values();
+            check_query_not_empty(pivots.len(), query.len())?;
+            let mut distances = vec![0.0; centroids.len()];
+            i8::cosine_batch_into(query, pivots.values(), query.len(), &mut distances);
+            smallest_nprobes(distances, nprobes)
+        }
         (DataType::Float16, DataType::Float16) => {
             let centroids = centroids.values().as_primitive::<Float16Type>().values();
             let query = query.as_primitive::<Float16Type>().values();
@@ -2305,6 +2313,16 @@ pub fn kmeans_find_partitions_arrow_array(
             query.data_type()
         ))),
     }
+}
+
+// The IVF Tensor format has a byte type but no signed byte type.
+// Cosine pivots preserve the two's-complement bytes of sampled Int8 rows.
+fn signed_pivots(centroids: &FixedSizeListArray) -> PrimitiveArray<Int8Type> {
+    let bytes = centroids.values().as_primitive::<UInt8Type>();
+    PrimitiveArray::new(
+        bytes.values().inner().clone().into(),
+        bytes.nulls().cloned(),
+    )
 }
 
 #[inline]
@@ -2527,6 +2545,32 @@ pub fn compute_partitions_arrow_array(
         ));
     }
     match (centroids.value_type(), vectors.value_type()) {
+        (DataType::UInt8, DataType::Int8) if distance_type == DistanceType::Cosine => {
+            let dim = vectors.value_length() as usize;
+            let pivots = signed_pivots(centroids);
+            check_query_not_empty(pivots.len(), dim)?;
+            let pivots = pivots.values();
+            let norms: Vec<_> = pivots.chunks_exact(dim).map(i8::norm_l2).collect();
+            let values = vectors.values().as_primitive::<Int8Type>().values();
+            Ok(values
+                .chunks_exact(dim)
+                .map(|row| {
+                    let norm = i8::norm_l2(row);
+                    pivots
+                        .chunks_exact(dim)
+                        .zip(&norms)
+                        .enumerate()
+                        .map(|(id, (pivot, &pivot_norm))| {
+                            (
+                                id as u32,
+                                i8::cosine_with_norms(row, norm, pivot_norm, pivot),
+                            )
+                        })
+                        .min_by(|a, b| a.1.total_cmp(&b.1))
+                        .map_or((None, None), |(id, d)| (Some(id), Some(d)))
+                })
+                .unzip())
+        }
         (DataType::Float16, DataType::Float16) => Ok(compute_partitions_with_dists::<
             Float16Type,
             KMeansAlgoFloat<Float16Type>,

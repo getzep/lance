@@ -450,6 +450,20 @@ impl Scanner {
             // on the targeted flat path below — only the specific stale rows, not the whole
             // fragment, so sparse overlays incur near-zero overhead.
             let stale_rows = self.overlay_stale_vector_rows(&index_segments)?;
+            // Native Int8 HNSW queries must never silently scan uncovered rows.
+            if (!fallback_fragments.is_empty() || !stale_rows.is_empty())
+                && element_type == DataType::Int8
+                && index_metric == MetricType::Cosine
+                && self
+                    .dataset
+                    .vector_index_types_for_segments(&q.column, &index_segments)
+                    .await?
+                    .contains(&IndexType::IvfHnswFlat)
+            {
+                return Err(Error::invalid_input(
+                    "Int8 cosine HNSW requires up-to-date index coverage. Index new or updated rows before searching.",
+                ));
+            }
             if self.is_batch_nearest {
                 let mixed = !fallback_fragments.is_empty();
                 if self
