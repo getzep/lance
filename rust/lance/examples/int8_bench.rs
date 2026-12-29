@@ -22,7 +22,7 @@ use lance_index::{
 use lance_io::{object_store::ObjectStoreParams, utils::tracking_store::IOTracker};
 use lance_linalg::distance::DistanceType;
 use serde_json::json;
-use std::{collections::HashSet, env, sync::Arc, time::Instant};
+use std::{collections::HashSet, env, io::Write, sync::Arc, time::Instant};
 
 const DIM: usize = 256;
 const K: usize = 128;
@@ -51,12 +51,17 @@ fn batch(start: usize, rows: usize, seed: u64) -> Result<RecordBatch> {
         ("vector", Arc::new(vectors) as ArrayRef),
     ])?)
 }
-fn timing(op: &str, start: Instant) {
-    println!(
-        "{}",
-        json!({"stage":op,"seconds":start.elapsed().as_secs_f64()})
-    );
+
+// The Python runner reads one complete JSON record per line.
+fn record(metric: serde_json::Value) -> Result<()> {
+    writeln!(std::io::stdout().lock(), "{metric}")?;
+    Ok(())
 }
+
+fn timing(op: &str, start: Instant) -> Result<()> {
+    record(json!({"stage": op, "seconds": start.elapsed().as_secs_f64()}))
+}
+
 async fn build(uri: &str, n: usize, parts: usize) -> Result<()> {
     let schema = batch(0, 1, 1)?.schema();
     let batches = (0..n).step_by(16384).map(move |start| {
@@ -73,7 +78,7 @@ async fn build(uri: &str, n: usize, parts: usize) -> Result<()> {
         }),
     )
     .await?;
-    timing("write", start);
+    timing("write", start)?;
     let start = Instant::now();
     let mut ivf = IvfBuildParams::new(parts);
     ivf.centroids = Some(Arc::new(FixedSizeListArray::try_new_from_values(
@@ -95,8 +100,7 @@ async fn build(uri: &str, n: usize, parts: usize) -> Result<()> {
         true,
     )
     .await?;
-    timing("build", start);
-    Ok(())
+    timing("build", start)
 }
 
 async fn search(
@@ -126,6 +130,7 @@ async fn search(
     }
     let hits = scan.try_into_batch().await?;
     let ids = hits["id"].as_primitive::<UInt32Type>().values().to_vec();
+    assert_eq!(ids.len(), K);
     assert_eq!(ids.iter().collect::<HashSet<_>>().len(), K);
     Ok(ids)
 }
@@ -191,12 +196,12 @@ async fn verify_storage(ds: &Dataset, parts: usize, rows: usize, after_delete: b
         }
     }
     assert_eq!(stored, rows);
-    println!(
-        "{}",
-        json!({"stage":"verified_storage", "after_delete":after_delete,
-        "index_rows":stored, "int8_bytes":stored * DIM})
-    );
-    Ok(())
+    record(json!({
+        "stage": "verified_storage",
+        "after_delete": after_delete,
+        "index_rows": stored,
+        "int8_bytes": stored * DIM
+    }))
 }
 
 async fn measure(uri: &str, cache: &str, parts: usize, ef: usize, count: usize) -> Result<()> {
@@ -231,16 +236,24 @@ async fn measure(uri: &str, cache: &str, parts: usize, ef: usize, count: usize) 
             } else {
                 0.
             };
-            println!(
-                "{}",
-                json!({"stage":mode,"concurrency":concurrency,"queries":count,"recall":recall,"p50_ms":p(50),"p95_ms":p(95),"p99_ms":p(99),"qps":qps,"s3_gets":gets,"samples_ms_hits_reads":results})
-            );
+            record(json!({
+                "stage": mode,
+                "concurrency": concurrency,
+                "queries": count,
+                "recall": recall,
+                "p50_ms": p(50),
+                "p95_ms": p(95),
+                "p99_ms": p(99),
+                "qps": qps,
+                "s3_gets": gets,
+                "samples_ms_hits_reads": results
+            }))?;
             passed &= recall >= 0.995;
         }
     }
-    println!("{}", json!({"stage":"recall_check","passed":passed}));
-    Ok(())
+    record(json!({"stage": "recall_check", "passed": passed}))
 }
+
 async fn mutate(uri: &str, n: usize, parts: usize, ef: usize) -> Result<()> {
     let mut ds = Dataset::open(uri).await?;
     let append = batch(n, 128, 0x300000000)?;
@@ -251,7 +264,7 @@ async fn mutate(uri: &str, n: usize, parts: usize, ef: usize) -> Result<()> {
     )
     .await?;
     ds.optimize_indices(&OptimizeOptions::append()).await?;
-    timing("append_index_128", start);
+    timing("append_index_128", start)?;
     let appended = bytes(0x300000000, 1);
     assert_eq!(search(&ds, &appended, parts, ef, true).await?[0], n as u32);
     let start = Instant::now();
@@ -262,12 +275,12 @@ async fn mutate(uri: &str, n: usize, parts: usize, ef: usize) -> Result<()> {
         .await?;
     ds = (*updated).clone();
     ds.optimize_indices(&OptimizeOptions::append()).await?;
-    timing("update_index_1", start);
+    timing("update_index_1", start)?;
     let replacement = bytes(0x400000000, 1);
     assert_eq!(search(&ds, &replacement, parts, ef, true).await?[0], 0);
     let start = Instant::now();
     ds.delete(&format!("id >= {n}")).await?;
-    timing("delete_128", start);
+    timing("delete_128", start)?;
     let start = Instant::now();
     compact_files(
         &mut ds,
@@ -278,11 +291,11 @@ async fn mutate(uri: &str, n: usize, parts: usize, ef: usize) -> Result<()> {
         None,
     )
     .await?;
-    timing("compact", start);
+    timing("compact", start)?;
     let start = Instant::now();
     ds.cleanup_old_versions(chrono::Duration::zero(), Some(false), Some(true))
         .await?;
-    timing("cleanup", start);
+    timing("cleanup", start)?;
     let ds = Dataset::open(uri).await?;
     assert_eq!(ds.count_rows(None).await?, n);
     verify_storage(&ds, parts, n, true).await?;
