@@ -934,7 +934,17 @@ async fn test_native_strategy_scoring_through_fragment_reuse(
             .await
             .unwrap();
         let actual = search_global(&lazy, &query, filter.clone()).await.unwrap();
-        assert_eq!(result_bits(&actual), result_bits(&expected));
+        if matches!(factory, NativeScanFactory::Global) {
+            // search_partitions returns an unordered heap. Scoring in file
+            // order can change its layout before the scanner ranks the hits.
+            let pairs = |batch: &RecordBatch| {
+                let (ids, distances) = result_bits(batch);
+                ids.into_iter().zip(distances).sorted().collect_vec()
+            };
+            assert_eq!(pairs(&actual), pairs(&expected));
+        } else {
+            assert_eq!(result_bits(&actual), result_bits(&expected));
+        }
         assert_eq!(actual.num_rows(), k.min(live.num_rows()));
         assert!(
             result_bits(&actual)
