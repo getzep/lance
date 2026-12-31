@@ -10,7 +10,9 @@ use crate::index::frag_reuse::{
     open_row_id_remapping,
 };
 use crate::index::loading::IvfIndexStateCacheKey;
-use crate::index::vector::ivf::v2::rabit_scan::{RabitCacheLayout, RabitScanScope};
+use crate::index::vector::ivf::v2::rabit_scan::{
+    RabitCacheLayout, RabitScanOptions, RabitScanScope,
+};
 use crate::session::Session;
 use crate::utils::test::serializing_cache::SerializingCacheBackend;
 use datafusion::error::DataFusionError;
@@ -27,6 +29,7 @@ use lance_index::vector::storage::{
 use lance_index::vector::{PartitionSearchControl, VECTOR_RESULT_SCHEMA};
 use lance_table::transaction::{Operation, RewriteGroup, Transaction};
 
+mod global_tests;
 mod native_fast_tests;
 
 fn lazy_index(index: &Arc<dyn VectorIndex>) -> &IVFIndex<FlatIndex, RabitQuantizer> {
@@ -784,6 +787,7 @@ enum FragmentReuseFilter {
 async fn test_native_strategy_scoring_through_fragment_reuse(
     #[case] tagged: bool,
     #[values(
+        NativeScanFactory::Global,
         NativeScanFactory::Whole(RabitCacheLayout::Planes),
         NativeScanFactory::Survivors(ExIndex::Identity, RabitScanScope::Query),
         NativeScanFactory::Survivors(ExIndex::Compact, RabitScanScope::Query)
@@ -967,6 +971,7 @@ async fn test_native_strategy_scoring_through_fragment_reuse(
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum NativeScanFactory {
+    Global,
     Whole(RabitCacheLayout),
     Survivors(ExIndex, RabitScanScope),
 }
@@ -977,6 +982,11 @@ impl super::super::rabit_scan::RabitScanFactory for NativeScanFactory {
         _file: &IndexFileKey,
         _origin: OriginLatencyClass,
     ) -> Result<Arc<dyn super::super::rabit_scan::RabitScan>> {
+        if matches!(self, Self::Global) {
+            return Ok(Arc::new(
+                RabitScanOptions::default().with_global_sign_pruning(32.try_into().unwrap()),
+            ));
+        }
         Ok(Arc::new(*self))
     }
 }
@@ -986,7 +996,7 @@ impl super::super::rabit_scan::RabitScan for NativeScanFactory {
     fn cache_layout(&self) -> RabitCacheLayout {
         match self {
             Self::Whole(layout) => *layout,
-            Self::Survivors(_, _) => RabitCacheLayout::Planes,
+            Self::Global | Self::Survivors(_, _) => RabitCacheLayout::Planes,
         }
     }
 
@@ -1021,6 +1031,7 @@ impl super::super::rabit_scan::RabitScan for NativeScanFactory {
         for probe in context.probes.clone() {
             let partition = context.partitions.value(probe) as usize;
             match self {
+                Self::Global => unreachable!(),
                 Self::Whole(_) => {
                     let prepared = context
                         .prepare_partition(partition, context.centroid_distances.value(probe))

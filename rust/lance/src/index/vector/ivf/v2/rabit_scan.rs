@@ -53,12 +53,20 @@ use crate::index::vector::ivf::search_memory::{
 
 pub(crate) type RabitIndex = IVFIndex<FlatIndex, RabitQuantizer>;
 
+mod global;
+pub use global::RabitScanOptions;
+
 /// Creates runtime execution state for an opened RaBitQ index with current plane storage.
 ///
 /// Installed with [`crate::session::Session::with_rabit_scan_factory`].
 /// Called on fresh opens and on reconstruction from cached file metadata;
 /// implementations must not assume that an earlier session's strategy remains installed.
 pub trait RabitScanFactory: Debug + Send + Sync {
+    /// Native configuration for planning and binding readers at open.
+    fn options(&self) -> Option<&RabitScanOptions> {
+        None
+    }
+
     /// Bind the current session's strategy to this file and resolved origin class.
     /// Errors fail index opening rather than silently selecting another implementation.
     fn create(&self, file: &IndexFileKey, origin: OriginLatencyClass)
