@@ -2614,10 +2614,10 @@ mod tests {
             ))
             .await
         } else {
-            Box::pin(check_join_storage::<FlatIndex, _>(
+            check_join_storage::<FlatIndex, _>(
                 lance_index::vector::sq::ScalarQuantizer::with_bounds(8, 8, 0.0..25.0),
                 (),
-            ))
+            )
             .await
         }
     }

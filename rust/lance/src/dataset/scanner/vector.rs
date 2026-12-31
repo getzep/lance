@@ -450,41 +450,6 @@ impl Scanner {
             // on the targeted flat path below — only the specific stale rows, not the whole
             // fragment, so sparse overlays incur near-zero overhead.
             let stale_rows = self.overlay_stale_vector_rows(&index_segments)?;
-            // Resolve global coverage before building the ANN plan. The
-            // adaptive control stream must never receive a query-wide heap
-            // in place of the per-partition batches it counts.
-            if self
-                .dataset
-                .session()
-                .rabit_scan_factory()
-                .is_some_and(|f| f.options().is_some_and(|opts| opts.global_sign_scan()))
-                && matches!(vector_type, DataType::FixedSizeList(_, _))
-                && q.approx_mode != lance_index::vector::ApproxMode::Fast
-                && index_segments.iter().filter(|s| !is_definition_only_segment(s)).all(|segment| {
-                    segment.index_details.as_ref()
-                        .and_then(|details| details.to_msg::<VectorIndexDetails>().ok())
-                        .is_some_and(|details| details.hnsw_index_config.is_none()
-                            && matches!(details.compression, Some(Compression::Rq(rq)) if (2..=9).contains(&rq.num_bits)))
-                })
-            {
-                let mut probes = 1;
-                for segment in index_segments
-                    .iter()
-                    .filter(|s| !is_definition_only_segment(s))
-                {
-                    let index = self
-                        .dataset
-                        .open_vector_index(&q.column, &segment.uuid, &NoOpMetricsCollector)
-                        .await?;
-                    probes = probes.max(index.total_partitions());
-                }
-                q.minimum_nprobes = probes;
-                q.maximum_nprobes = Some(probes);
-                q.query_parallelism = 1;
-                if self.is_batch_nearest {
-                    return self.batch_per_query_vector_search(filter_plan, &q).await;
-                }
-            }
             if self.is_batch_nearest {
                 let mixed = !fallback_fragments.is_empty();
                 if self

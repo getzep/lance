@@ -2559,18 +2559,11 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
             context
                 .rabit_scan_factory
                 .as_ref()
-                .filter(|factory| factory.options().is_none_or(|opts| opts.global_sign_scan()))
                 .map(|factory| factory.create(&index_file, origin_latency))
                 .transpose()?
         } else {
             None
         };
-        let (index_reader, storage, resident_columns) = Self::configure_rabit_reads(
-            index_reader,
-            storage,
-            resident_columns,
-            context.rabit_scan_factory.as_deref(),
-        );
         let resident_store =
             Self::resident_store_at_open(resident_columns, &index_file, context).await?;
         let storage = storage
@@ -2741,31 +2734,6 @@ impl<S: IvfSubIndex + 'static, Q: Quantization> IVFIndex<S, Q> {
         self.origin_latency = origin_latency;
         self.storage = self.storage.with_origin_latency(origin_latency);
         Ok(self)
-    }
-
-    fn configure_rabit_reads(
-        reader: FileReader,
-        storage: IvfQuantizationStorage<Q>,
-        resident: bool,
-        factory: Option<&dyn RabitScanFactory>,
-    ) -> (FileReader, IvfQuantizationStorage<Q>, bool) {
-        let options = factory.and_then(RabitScanFactory::options).filter(|_| {
-            S::name() == FlatIndex::name() && Q::quantization_type() == QuantizationType::Rabit
-        });
-        let Some(options) = options else {
-            return (reader, storage, resident);
-        };
-        // Keep factors with their evictable planes. Eager resident stores
-        // would fetch every partition during a cold open.
-        if let Some(reads) = &options.reads {
-            (
-                reader.with_bounded_reads(reads),
-                storage.with_bounded_reads(reads),
-                false,
-            )
-        } else {
-            (reader, storage, resident && !options.global_sign_scan())
-        }
     }
 
     /// Whether an index keeps the small columns of `storage`'s file
@@ -5780,18 +5748,11 @@ async fn reconstruct_typed<S: IvfSubIndex + 'static, Q: Quantization + 'static>(
         context
             .rabit_scan_factory
             .as_ref()
-            .filter(|factory| factory.options().is_none_or(|opts| opts.global_sign_scan()))
             .map(|factory| factory.create(&index_file, origin_latency))
             .transpose()?
     } else {
         None
     };
-    let (index_reader, storage, resident) = IVFIndex::<S, Q>::configure_rabit_reads(
-        index_reader,
-        storage,
-        resident,
-        context.rabit_scan_factory.as_deref(),
-    );
     let resident_columns =
         IVFIndex::<S, Q>::resident_store_at_open(resident, &index_file, context).await?;
     let storage = storage

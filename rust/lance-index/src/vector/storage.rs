@@ -2136,13 +2136,6 @@ impl<Q: Quantization> IvfQuantizationStorage<Q> {
         &self.reader
     }
 
-    /// Apply the same read limits to whole partitions and projected planes.
-    #[doc(hidden)]
-    pub fn with_bounded_reads(mut self, reads: &lance_file::reader::BoundedReads) -> Self {
-        self.reader = self.reader.with_bounded_reads(reads);
-        self
-    }
-
     pub fn ivf(&self) -> &IvfModel {
         &self.ivf
     }

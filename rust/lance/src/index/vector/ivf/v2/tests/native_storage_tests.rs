@@ -88,15 +88,6 @@ pub(super) async fn native_fixture_with_stable_ids(
     uri: &str,
     enable_stable_row_ids: bool,
 ) -> (Dataset, RecordBatch) {
-    native_fixture_with_params(uri, enable_stable_row_ids, DistanceType::L2, 7).await
-}
-
-pub(super) async fn native_fixture_with_params(
-    uri: &str,
-    enable_stable_row_ids: bool,
-    metric: DistanceType,
-    bits: u8,
-) -> (Dataset, RecordBatch) {
     let batch = gen_batch()
         .with_seed(Seed::from(42))
         .col(
@@ -120,9 +111,9 @@ pub(super) async fn native_fixture_with_params(
     .unwrap();
     let vectors = batch["vector"].as_fixed_size_list();
     let params = VectorIndexParams::with_ivf_rq_params(
-        metric,
+        DistanceType::L2,
         IvfBuildParams::try_with_centroids(4, Arc::new(vectors.slice(0, 4))).unwrap(),
-        RQBuildParams::new(bits),
+        RQBuildParams::new(7),
     );
     dataset
         .create_index(&["vector"], IndexType::Vector, None, &params, true)

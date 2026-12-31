@@ -2317,9 +2317,7 @@ fn flush_pending_slices(
     pending_slices.clear();
 }
 
-/// Reassemble sorted logical ranges from their ordered physical reads.
-#[doc(hidden)]
-pub fn slice_request_bytes(
+fn slice_request_bytes(
     request: &[Range<u64>],
     updated_requests: &[Range<u64>],
     mut bytes_vec: Vec<Bytes>,

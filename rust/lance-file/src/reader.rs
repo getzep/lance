@@ -57,8 +57,6 @@ use crate::{
 };
 
 mod binary_slices;
-mod bounded;
-pub use bounded::BoundedReads;
 pub(crate) mod chunked_read;
 mod decode_dispatch;
 mod observed_tail;
